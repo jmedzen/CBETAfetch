@@ -249,7 +249,7 @@ def test_pipeline_run_endpoint(client: TestClient, temp_dir):
         "formats": ["pdf", "epub"]
     }
     with patch("core.downloader.SutraDownloader.download_from_ids", return_value=BatchSummary(total=2, succeeded=2)):
-        with patch("server.routes.organize_downloaded_artifacts", return_value=["test.pdf"]):
+        with patch("core.processor.organize_downloaded_artifacts", return_value=["test.pdf"]):
             response_eb = client.post("/api/pipeline/run", json=payload_ebook)
             assert response_eb.status_code == 200
             assert response_eb.json()["status"] == "started"
@@ -343,7 +343,7 @@ def test_api_xml_to_obsidian_endpoint(client: TestClient, temp_dir):
         "include_page_marks": False,
         "include_line_anchors": False
     }
-    with patch("server.routes.convert_xml_directory_to_obsidian", return_value=10):
+    with patch("core.xml_to_obsidian.convert_xml_directory_to_obsidian", return_value=10):
         res = client.post("/api/xml_repo/convert_obsidian", json=payload)
         assert res.status_code == 200
         assert res.json()["status"] == "started"

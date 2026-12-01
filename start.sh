@@ -6,7 +6,11 @@ cd "$(dirname "$0")"
 if [ ! -d ".venv" ]; then
     echo "Creating virtual environment for CBETAfetch 2.0..."
     python3 -m venv .venv
-    UV_CACHE_DIR=/tmp/uv-cache uv pip install --python ./.venv/bin/python fastapi uvicorn pydantic aiofiles httpx pytest pytest-asyncio requests
+    if command -v uv >/dev/null 2>&1; then
+        UV_CACHE_DIR=/tmp/uv-cache uv pip install --python ./.venv/bin/python -r requirements.txt
+    else
+        ./.venv/bin/pip install -r requirements.txt
+    fi
 fi
 
 echo "Verifying CBETAfetch 2.0 Core Subsystems..."

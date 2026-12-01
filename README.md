@@ -81,6 +81,93 @@ cd /Users/jm/SyncDev/A1-antigravity/CBETAfetch2
 
 ---
 
+## 🤖 AI Agent 介面 (MCP Server ＋ JSON CLI)
+
+CBETAfetch 的**所有功能**都可由 AI agent 直接呼叫，提供兩種介面，背後共用同一套工具定義（`agent/tools.py`）與功能邏輯（`core/operations.py`），與 Web UI 行為一致：
+
+1. **MCP Server**（`mcp_server.py`）：供 Claude Code、Claude Desktop 及其他支援 Model Context Protocol 的 agent 使用，共 28 個工具，皆附 JSON Schema、參數說明與唯讀／破壞性標註。
+2. **JSON CLI**（`cbeta_cli.py`）：非互動式命令列，每個工具即一個子指令，輸出固定為單一 JSON，適合腳本或任何能執行 shell 的 agent。
+
+自動化測試 `tests/test_agent_tools.py` 會檢查每個 REST API 功能端點都有對應的 agent 工具，日後新增功能若漏接 agent 介面，測試即會失敗。
+
+### 1. 安裝
+
+```bash
+./.venv/bin/pip install -r requirements.txt   # 已包含 mcp 套件（支援 mcp 1.x 與 2.x，需 Python 3.10+）
+```
+
+### 2. 接上 MCP Server
+
+**Claude Code**：專案根目錄已附 `.mcp.json`，在本專案資料夾內開啟 Claude Code 即會自動偵測 `cbetafetch` 伺服器。或手動加入：
+
+```bash
+claude mcp add cbetafetch -- /Users/jm/SyncDev/A1-antigravity/CBETAfetch2/.venv/bin/python /Users/jm/SyncDev/A1-antigravity/CBETAfetch2/mcp_server.py
+```
+
+**Claude Desktop**（`claude_desktop_config.json`）：
+
+```json
+{
+  "mcpServers": {
+    "cbetafetch": {
+      "command": "/Users/jm/SyncDev/A1-antigravity/CBETAfetch2/.venv/bin/python",
+      "args": ["/Users/jm/SyncDev/A1-antigravity/CBETAfetch2/mcp_server.py"]
+    }
+  }
+}
+```
+
+亦可用 HTTP 方式提供：`python mcp_server.py --transport streamable-http --port 10068`。
+
+### 3. 使用 JSON CLI
+
+```bash
+python cbeta_cli.py list-tools                                   # 列出所有工具、說明與 JSON Schema
+python cbeta_cli.py parse_sutra_ids --id-list "T1585, T1500-T1502"
+python cbeta_cli.py run_pipeline --id-list T1585 --formats txt   # 下載 ➔ 合併 ➔ Markdown 排版一次完成
+python cbeta_cli.py download_sutras --args '{"id_list": "T0235", "formats": ["txt", "epub"]}'
+python cbeta_cli.py read_library_file --filename "T1585《成唯識論》.md" --max-chars 2000
+```
+
+- 成功輸出 `{"ok": true, "tool": ..., "result": ...}`，失敗輸出 `{"ok": false, "error": ...}`。
+- 結束碼：`0` 成功、`1` 作業失敗、`2` 參數錯誤。執行日誌輸出到 stderr（`--quiet` 可關閉）。
+- `--args` 可一次傳入 JSON 物件（`-` 代表從 stdin 讀取），個別旗標會覆寫其中的值。
+
+### 4. 路徑與長時間工作
+
+- 相對路徑一律以 CBETAfetch 主目錄為準（預設為專案根目錄，可用 `--home` 或環境變數 `CBETAFETCH_HOME` 指定），不受 agent 啟動位置影響，與 Web UI 使用同一組 `downloads/`、`complete/`、`downloads-xml/` 資料夾。
+- 下載、合併、轉換、Git 同步與流水線屬於長時間工作。在 MCP 中預設 `background=true`，會立即回傳 `job_id`，再以 `wait_for_job`／`get_job` 追蹤、`cancel_job` 中斷；設 `background=false` 則等待完成後直接回傳結果。CLI 一律同步執行至完成（Ctrl-C 會中斷工作）。
+- MCP 工作清單只包含該 MCP 程序啟動的工作，與 Web UI 的工作清單分開。
+
+### 5. 工具一覽
+
+| 工具 | 類型 | 功能 | 對應 Web／REST 功能 |
+| :--- | :--- | :--- | :--- |
+| `get_config` | 唯讀 | 主目錄、下載／輸出／XML 目錄與預設來源網址 | `GET /api/config` |
+| `get_status` | 唯讀 | 目前是否有執行中的工作 | `GET /api/status` |
+| `run_self_test` | 唯讀 | 執行 13 項全系統自我診斷 | `GET /api/system/self-test` |
+| `check_remote_updates` | 唯讀（連網） | 查詢遠端全藏壓縮包與 XML 倉庫最後更新時間 | `GET /api/remote/updates` |
+| `parse_sutra_ids` | 唯讀 | 驗證並展開經號與區間（如 `T1500-T1505`、`JB234`） | 經號解析 |
+| `build_download_urls` | 唯讀 | 列出指定經號與格式的實際下載網址 | 網址建構 |
+| `format_headings_text` | 唯讀 | 對一段文字套用 H2 卷／品／地標題規則（含卷首卷尾去重） | H2 排版引擎 |
+| `convert_text_to_markdown` | 唯讀 | 將一段 CBETA 純文字轉為 Markdown | 純文字轉 Markdown |
+| `download_sutras` | 長時間工作 | 多格式批次下載（txt、html、epub、mobi、pdf、docx、odt、docusky、txt+校注） | `POST /api/download` |
+| `process_downloads` | 長時間工作 | 解壓、卷次自然排序（TOC 置尾）並合併為單一典籍 | `POST /api/process` |
+| `convert_to_markdown` | 長時間工作 | 將資料夾內 .txt 轉為 Markdown 並套用 H2 標題 | `POST /api/convert_md` |
+| `format_headings` | 長時間工作 | 對磁碟上的 .md 檔或資料夾套用 H2 標題 | `POST /api/format_headings` |
+| `run_pipeline` | 長時間工作 | 一鍵流水線：下載 ➔ 合併 ➔ Markdown 排版 ➔ 電子書歸檔 | `POST /api/pipeline/run` |
+| `download_complete_canon` | 長時間工作 | 全藏下載（txt 壓縮包版或 TEI P5 XML 版） | `POST /api/complete_process` |
+| `sync_xml_repo` | 長時間工作 | Clone／Pull CBETA TEI P5 XML 倉庫 | `POST /api/xml_repo/sync` |
+| `get_xml_repo_info` | 唯讀 | 本地 XML 倉庫的 commit、分支與檔案數 | `GET /api/xml_repo/status` |
+| `convert_xml_to_obsidian` | 長時間工作 | TEI P5 XML 批次轉為 Obsidian Markdown | `POST /api/xml_repo/convert_obsidian` |
+| `list_jobs` / `get_job` / `wait_for_job` / `cancel_job` | 工作管理 | 列出、查詢、等待與中斷工作（僅 MCP） | `/api/jobs*` |
+| `list_presets` / `get_preset` | 唯讀 | 典籍預設庫（唯識、般若、阿含⋯）與經號 | `GET /api/presets` |
+| `save_preset` / `delete_preset` / `reset_presets` | 寫入 | 新增／修改、刪除、重設預設庫 | `POST`／`DELETE /api/presets*` |
+| `list_library_files` | 唯讀 | 列出成果庫中的典籍與電子書 | `GET /api/complete/files` |
+| `read_library_file` | 唯讀 | 分段讀取成果庫典籍內容（二進位檔回傳絕對路徑） | `GET /api/complete/file`、`/download` |
+
+---
+
 ## 🧪 執行自我功能檢測與自動化測試
 
 ### 1. 終端快速自檢
@@ -109,8 +196,16 @@ CBETAfetch2/
 ├── run.py                     # CBETAfetch 2.0 啟動入口 (預設 Port: 10067)
 ├── start.sh                   # 一鍵環境建置、自檢並啟動指令碼
 ├── verify.py                  # 系統自我功能檢測驗證程式 (支援 --pytest)
+├── mcp_server.py              # AI agent 用 MCP Server 啟動入口
+├── cbeta_cli.py               # AI agent 用 JSON CLI 啟動入口
+├── .mcp.json                  # Claude Code 專案 MCP 設定
+├── agent/                     # AI agent 介面層
+│   ├── tools.py               # 所有 agent 工具的單一定義來源 (型別、說明、工作管理)
+│   ├── mcp_server.py          # MCP Server (支援 mcp 1.x / 2.x)
+│   └── cli.py                 # 由工具定義自動產生的 JSON CLI
 ├── requirements.txt           # Python 套件相依性宣告
 ├── core/                      # 核心商業邏輯模組
+│   ├── operations.py          # 各功能的共用作業層 (Web API 與 agent 介面共用)
 │   ├── id_parser.py           # 經號解析器 (單一編號、範圍展開、藏號提取、驗證)
 │   ├── downloader.py          # 多格式下載引擎 (TXT/HTML/EPUB/MOBI/PDF/全藏包)
 │   ├── processor.py           # 壓縮檔解壓、TOC 置尾排序、卷次合併與批次處理
@@ -133,6 +228,8 @@ CBETAfetch2/
 ├── tests/                     # 完整自動化測試單元 (124 項測試全部通過，覆蓋率 91%)
 │   ├── conftest.py            # Pytest 測試環境與隔離 fixtures
 │   ├── test_api.py            # REST API、相容路由與錯誤邊界測試
+│   ├── test_agent_tools.py    # agent 工具行為與「每個 REST 功能皆有 agent 工具」檢查
+│   ├── test_agent_interfaces.py # MCP Server 與 JSON CLI 端對端測試
 │   ├── test_cli.py            # run.py 啟動參數與命令列測試
 │   ├── test_converter.py      # 純文字轉 Markdown 邊界測試
 │   ├── test_coverage_boost.py # 深入分支與錯誤處理邊界測試

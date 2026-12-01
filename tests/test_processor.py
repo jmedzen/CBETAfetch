@@ -227,3 +227,34 @@ def test_organize_downloaded_artifacts(temp_dir):
     assert os.path.exists(os.path.join(out_dir, "T0099_001.docx"))
 
 
+
+
+SEP = "#" + "-" * 70
+HEADER_CASES = [
+    ("CC0001", "CBETA 選集 第 1 冊 No. 1 續比丘尼傳", "續比丘尼傳"),
+    ("D8869", "國家圖書館善本佛典 第 20 冊 No. 8869 惟教三昧（存卷下　前殘）", "惟教三昧（存卷下　前殘）"),
+    ("TX0001", "太虛大師全書 第 1 冊 No. 1 太虛大師全書．第一編　佛法總學(第1卷-第26卷)",
+     "太虛大師全書．第一編　佛法總學(第1卷-第26卷)"),
+    ("ZW0091", "藏外佛教文獻 第 11 冊 No. 91 金剛峻經作用威儀法則　大毘盧遮那佛金剛心地法門密法戒壇法儀則",
+     "金剛峻經作用威儀法則　大毘盧遮那佛金剛心地法門密法戒壇法儀則"),
+    ("JB005", "嘉興大藏經（新文豐版） 第 15 冊 No. B005 大方廣佛華嚴經普賢行願品別行疏鈔（選錄「華嚴宗七祖行蹟」及「附錄」）",
+     "大方廣佛華嚴經普賢行願品別行疏鈔（選錄「華嚴宗七祖行蹟」及「附錄」）"),
+    ("T1585", "大正新脩大藏經 第 31 冊 No. 1585 成唯識論", "成唯識論"),
+    ("TX0002", "太虛全書第 X01 冊 No. TX01n0001 第一編　佛法總學", "第一編　佛法總學"),
+]
+
+
+@pytest.mark.parametrize("sutra_id,info,expected", HEADER_CASES)
+def test_extract_sutra_metadata_full_cbeta_header(temp_dir, sutra_id, info, expected):
+    """Titles containing spaces, or collection names containing 'CBETA', must be kept whole."""
+    path = os.path.join(temp_dir, f"{sutra_id}_001.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{SEP}\n#【經文資訊】{info}\n#【版本記錄】發行日期：2026-12\n{SEP}\n\n本文\n")
+    assert extract_sutra_metadata(path) == (sutra_id, expected)
+
+
+def test_extract_sutra_metadata_skips_separator_lines(temp_dir):
+    path = os.path.join(temp_dir, "X0001_001.txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"{SEP}\n# 某經\n")
+    assert extract_sutra_metadata(path) == ("X0001", "某經")

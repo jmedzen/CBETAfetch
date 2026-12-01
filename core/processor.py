@@ -30,6 +30,12 @@ def sanitize_filename(filename: str) -> str:
     return cleaned.strip()
 
 
+# 'No. 1585 成唯識論', 'No. B005 ...', 'No. 1 太虛大師全書．第一編　佛法總學' -> title part
+TITLE_AFTER_NO_PATTERN = re.compile(r"\bNo\.\s*\S+\s+(\S.*)$")
+# Header separator lines such as '#------------------'
+SEPARATOR_LINE_PATTERN = re.compile(r"^[-=_─—\s]+$")
+
+
 def extract_sutra_metadata(first_file_path: str) -> Tuple[str, str]:
     """
     Extract Sutra ID and Sutra Name from the first volume file.
@@ -56,21 +62,35 @@ def extract_sutra_metadata(first_file_path: str) -> Tuple[str, str]:
             if idx != 1 and l:
                 candidate_lines.append(l)
 
+        # Preferred: the CBETA info line, e.g.
+        #   '# 【經文資訊】大正新脩大藏經 第 31 冊 No. 1585 成唯識論'
+        #   '# 【經文資訊】太虛大師全書 第 1 冊 No. 1 太虛大師全書．第一編　佛法總學(第1卷-第26卷)'
+        # The title is everything after 'No. <id>' and may itself contain spaces
+        # (full-width U+3000 or ASCII), so it must not be split on whitespace.
         for line in candidate_lines:
-            clean_line = line.lstrip("#").strip()
-            # Remove publisher boilerplate if any
-            if "CBETA" in clean_line or "Electronic Tripitaka" in clean_line:
-                continue
-            tokens = [t for t in re.split(r"\s+", clean_line) if t]
-            if not tokens:
-                continue
+            clean_line = line.lstrip("#/").strip()
+            m = TITLE_AFTER_NO_PATTERN.search(clean_line)
+            if m:
+                # Drop cross-references such as '[cf. No. 1586]' before the title
+                sutra_name = re.sub(r"^(?:\[[^\]]*\]\s*)+", "", m.group(1)).strip()
+                if sutra_name:
+                    break
 
-            # Pick last token, or second to last if last is empty
-            candidate = tokens[-1]
-            candidate = re.sub(r"^\[.*?\]", "", candidate).strip()
-            if candidate and not candidate.startswith("No.") and not candidate.startswith("CBETA"):
-                sutra_name = candidate
-                break
+        # Fallback for non-standard headers: last whitespace-separated token.
+        if not sutra_name:
+            for line in candidate_lines:
+                clean_line = line.lstrip("#/").strip()
+                if "CBETA" in clean_line or "Electronic Tripitaka" in clean_line:
+                    continue
+                if SEPARATOR_LINE_PATTERN.match(clean_line):
+                    continue
+                tokens = [t for t in re.split(r"\s+", clean_line) if t]
+                if not tokens:
+                    continue
+                candidate = re.sub(r"^\[.*?\]", "", tokens[-1]).strip()
+                if candidate and not candidate.startswith("No.") and not candidate.startswith("CBETA"):
+                    sutra_name = candidate
+                    break
 
     except Exception:
         pass

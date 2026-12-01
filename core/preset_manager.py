@@ -4,6 +4,7 @@ Manages curated and user-customized Buddhist scripture presets with disk persist
 """
 
 import os
+import sys
 import json
 import re
 from typing import List, Dict, Any, Optional
@@ -131,7 +132,7 @@ class PresetManager:
                     with open(fpath, "w", encoding="utf-8") as f:
                         json.dump(p, f, ensure_ascii=False, indent=2)
                 except Exception as e:
-                    print(f"Error seeding preset {p['id']}: {e}")
+                    print(f"Error seeding preset {p['id']}: {e}", file=sys.stderr)
 
         self.reload()
 
@@ -149,7 +150,7 @@ class PresetManager:
                         preset = PresetModel(**data)
                         self.presets[preset.id] = preset
                 except Exception as e:
-                    print(f"Error loading preset from {fname}: {e}")
+                    print(f"Error loading preset from {fname}: {e}", file=sys.stderr)
 
     def list_presets(self) -> List[Dict[str, Any]]:
         return [p.model_dump() for p in self.presets.values()]
