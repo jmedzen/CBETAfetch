@@ -12,16 +12,13 @@ from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse, Fil
 from pydantic import BaseModel, Field
 
 from core.id_parser import parse_id_list
-from core.downloader import SutraDownloader, DEFAULT_BASE_URL, DEFAULT_TEXT_PACK_URL
-from core.processor import process_project, process_cbeta_text_pack, organize_downloaded_artifacts
-from core.converter import convert_directory_to_md
-from core.headings import format_md_headings_in_directory
+from core.downloader import DEFAULT_BASE_URL, DEFAULT_TEXT_PACK_URL
+from core import operations as ops
 from core.job_engine import JobEngine, JobStatus, JobInfo
 from core.diagnostics import SystemDiagnostics
-from core.xml_repo import clone_or_update_xml_repo, get_xml_repo_status, DEFAULT_XML_P5_REPO
+from core.xml_repo import get_xml_repo_status, DEFAULT_XML_P5_REPO
 from core.preset_manager import PresetManager, PresetModel, DEFAULT_BUDDHIST_PRESETS
 from core.update_checker import get_all_remote_updates
-from core.xml_to_obsidian import convert_xml_directory_to_obsidian, convert_xml_file_to_obsidian_md
 
 router = APIRouter()
 
@@ -250,27 +247,10 @@ async def start_download(payload: DownloadPayload):
         base_url = payload.example_url.split("/download/")[0] + "/download/"
 
     def task(job: JobInfo, log):
-        log(f"Starting download task for {len(ids)} sutras...")
-        log(f"Target formats: {', '.join(formats)}")
-        log(f"Destination: {dest_dir}")
-        downloader = SutraDownloader(download_dir=dest_dir)
-
-        def check_cancel_callback(msg):
-            if job.is_cancelled():
-                downloader.cancel()
-            log(msg)
-
-        summary = downloader.download_from_ids(
-            ids=ids,
-            formats=formats,
-            base_url=base_url,
-            format_urls=format_urls,
-            progress_callback=check_cancel_callback
+        job.metadata["result"] = ops.download_sutras(
+            ids=ids, dest_dir=dest_dir, formats=formats, base_url=base_url,
+            format_urls=format_urls, log=log, cancel_event=job._cancel_event
         )
-        if job.is_cancelled():
-            log("Download cancelled by user.")
-        else:
-            log(f"Download finished: {summary.succeeded} succeeded, {summary.failed} failed.")
 
     job = job_engine.submit_task("download", task, metadata={"ids_count": len(ids), "formats": formats})
     return {"status": "started", "job_id": job.job_id}
@@ -284,14 +264,10 @@ async def start_process(payload: ProcessPayload):
         return JSONResponse(status_code=400, content={"status": "error", "message": f"Project directory not found: {project_dir}"})
 
     def task(job: JobInfo, log):
-        log(f"Starting process & combine task on {project_dir}...")
-        files = process_project(
-            working_dir=project_dir,
-            output_dir=payload.output_dir,
-            remove_zip=payload.remove_zip,
-            logger=log
+        job.metadata["result"] = ops.process_downloads(
+            project_dir=project_dir, output_dir=payload.output_dir,
+            remove_zip=payload.remove_zip, log=log
         )
-        log(f"Processed {len(files)} scripture(s) into complete directory.")
 
     job = job_engine.submit_task("process", task, metadata={"project_dir": project_dir})
     return {"status": "started", "job_id": job.job_id}
@@ -305,14 +281,10 @@ async def start_convert_md(payload: ConvertMdPayload):
         return JSONResponse(status_code=400, content={"status": "error", "message": f"Target directory not found: {target_dir}"})
 
     def task(job: JobInfo, log):
-        log(f"Starting Markdown conversion on {target_dir}...")
-        count = convert_directory_to_md(
-            target_dir=target_dir,
-            auto_heading=payload.auto_heading,
-            remove_source=payload.remove_source,
-            logger=log
+        job.metadata["result"] = ops.convert_to_markdown(
+            target_dir=target_dir, auto_heading=payload.auto_heading,
+            remove_source=payload.remove_source, log=log
         )
-        log(f"Markdown conversion completed: {count} files converted.")
 
     job = job_engine.submit_task("convert_md", task, metadata={"target_dir": target_dir})
     return {"status": "started", "job_id": job.job_id}
@@ -330,9 +302,7 @@ async def start_format_headings(payload: FormatHeadingsPayload):
         return JSONResponse(status_code=400, content={"status": "error", "message": f"Path not found: {abs_target}"})
 
     def task(job: JobInfo, log):
-        log(f"Formatting H2 headings in {abs_target}...")
-        count = format_md_headings_in_directory(abs_target, logger=log)
-        log(f"Headings formatting completed. Modified {count} files.")
+        job.metadata["result"] = ops.format_headings(abs_target, log=log)
 
     job = job_engine.submit_task("format_headings", task, metadata={"target": abs_target})
     return {"status": "started", "job_id": job.job_id}
@@ -348,20 +318,10 @@ async def start_complete_process(payload: CompleteProcessPayload):
         repo_url = payload.xml_repo_url or DEFAULT_XML_P5_REPO
 
         def xml_task(job: JobInfo, log):
-            log(f"啟動 CBETA TEI P5 XML 全藏庫同步作業...")
-            log(f"遠端 Repo: {repo_url}")
-            log(f"本地目標: {dest_dir}")
-            res = clone_or_update_xml_repo(
-                repo_url=repo_url,
-                target_dir=dest_dir,
-                shallow=payload.shallow,
-                progress_callback=log,
-                stop_event=job._cancel_event
+            job.metadata["result"] = ops.sync_xml_repo(
+                dest_dir=dest_dir, repo_url=repo_url, shallow=payload.shallow,
+                log=log, cancel_event=job._cancel_event
             )
-            if res.success:
-                log(f"XML 全藏庫同步圓滿完成！Commit: {res.commit_hash}")
-            else:
-                log(f"XML 同步失敗或已取消: {res.message}")
 
         job = job_engine.submit_task("xml_sync", xml_task, metadata={"dest_dir": dest_dir, "repo_url": repo_url})
         return {"status": "started", "job_id": job.job_id, "edition": "xml"}
@@ -370,31 +330,11 @@ async def start_complete_process(payload: CompleteProcessPayload):
     pack_url = payload.pack_url or DEFAULT_TEXT_PACK_URL
 
     def task(job: JobInfo, log):
-        log(f"Starting Complete Text Pack Process...")
-        log(f"Source URL: {pack_url}")
-        log(f"Destination: {dest_dir}")
-
-        downloader = SutraDownloader(download_dir=dest_dir)
-        log("Downloading full archive...")
-        res = downloader.download_file(pack_url, dest_dir=dest_dir, progress_callback=log, log_progress_dots=True)
-
-        if not res.success:
-            log(f"Complete pack download failed: {res.error}")
-            return
-
-        zip_path = res.filepath or os.path.join(dest_dir, res.filename)
-        log(f"Download successful: {zip_path}")
-
-        process_cbeta_text_pack(
-            zip_path=zip_path,
-            dest_dir=dest_dir,
-            output_dir=payload.output_dir,
-            remove_zip=True,
-            convert_md=payload.convert_md,
-            auto_heading=payload.auto_heading,
-            logger=log
+        job.metadata["result"] = ops.download_complete_text_pack(
+            dest_dir=dest_dir, pack_url=pack_url, output_dir=payload.output_dir,
+            convert_md=payload.convert_md, auto_heading=payload.auto_heading,
+            log=log, cancel_event=job._cancel_event
         )
-        log("Complete Text Pack Process finished.")
 
     job = job_engine.submit_task("complete_pack", task, metadata={"dest_dir": dest_dir, "pack_url": pack_url, "edition": "txt"})
     return {"status": "started", "job_id": job.job_id, "edition": "txt"}
@@ -406,21 +346,10 @@ async def sync_xml_repo(payload: XmlSyncPayload):
     repo_url = payload.repo_url or DEFAULT_XML_P5_REPO
 
     def xml_task(job: JobInfo, log):
-        log(f"啟動 CBETA TEI P5 XML 全藏庫同步作業...")
-        log(f"遠端 Repo: {repo_url}")
-        log(f"本地目標: {dest_dir}")
-        res = clone_or_update_xml_repo(
-            repo_url=repo_url,
-            target_dir=dest_dir,
-            shallow=payload.shallow,
-            branch=payload.branch,
-            progress_callback=log,
-            stop_event=job._cancel_event
+        job.metadata["result"] = ops.sync_xml_repo(
+            dest_dir=dest_dir, repo_url=repo_url, shallow=payload.shallow,
+            branch=payload.branch, log=log, cancel_event=job._cancel_event
         )
-        if res.success:
-            log(f"XML 全藏庫同步圓滿完成！Commit: {res.commit_hash}")
-        else:
-            log(f"XML 同步失敗或已取消: {res.message}")
 
     job = job_engine.submit_task("xml_sync", xml_task, metadata={"dest_dir": dest_dir, "repo_url": repo_url})
     return {"status": "started", "job_id": job.job_id}
@@ -438,21 +367,12 @@ async def convert_xml_obsidian_endpoint(payload: XmlToObsidianPayload):
     output_dir = os.path.abspath(payload.output_dir)
 
     def task(job: JobInfo, log):
-        log(f"啟動 CBETA TEI P5 XML 轉 Obsidian Markdown 作業...")
-        log(f"來源 XML 目錄: {xml_dir}")
-        log(f"匯出目標目錄: {output_dir}")
-        count = convert_xml_directory_to_obsidian(
-            xml_dir=xml_dir,
-            output_dir=output_dir,
-            include_line_anchors=payload.include_line_anchors,
+        job.metadata["result"] = ops.convert_xml_to_obsidian(
+            xml_dir=xml_dir, output_dir=output_dir,
             include_page_marks=payload.include_page_marks,
-            progress_callback=log,
-            stop_event=job._cancel_event
+            include_line_anchors=payload.include_line_anchors,
+            log=log, cancel_event=job._cancel_event
         )
-        if job.is_cancelled():
-            log(f"XML 轉 Obsidian 作業已被使用者中斷 (共完成 {count} 部)。")
-        else:
-            log(f"✨ 轉換作業圓滿完成！共產出 {count} 份標準 Obsidian Markdown 經文筆記。")
 
     job = job_engine.submit_task("xml_to_obsidian", task, metadata={"xml_dir": xml_dir, "output_dir": output_dir})
     return {"status": "started", "job_id": job.job_id}
@@ -576,63 +496,13 @@ async def reset_presets_endpoint():
 
 # --- Complete Output File Management & Workbench ---
 
-# --- Complete Output File Management & Workbench ---
-
 @router.get("/api/complete/files")
 async def list_complete_files(output_dir: Optional[str] = None):
     """
     List processed scripture files in the complete directory across all supported formats.
     """
     target = os.path.abspath(output_dir) if output_dir else os.path.join(base_dir, "complete")
-    if not os.path.isdir(target):
-        return []
-
-    files_list = []
-    type_map = {
-        ".md": ("markdown", "sutra_md", "Markdown 經文"),
-        ".txt": ("text", "sutra_md", "純文字經文"),
-        ".pdf": ("pdf", "ebook", "PDF 文件"),
-        ".epub": ("epub", "ebook", "EPUB 電子書"),
-        ".mobi": ("mobi", "ebook", "MOBI 電子書"),
-        ".docx": ("word", "document", "Word 文件"),
-        ".odt": ("opendoc", "document", "ODT 開放文件"),
-        ".xml": ("xml", "data", "XML 經文數據"),
-        ".html": ("html", "data", "HTML 網頁")
-    }
-
-    for root, _, entries in os.walk(target):
-        for entry in sorted(entries):
-            if entry.startswith("."):
-                continue
-            full_path = os.path.join(root, entry)
-            if not os.path.isfile(full_path):
-                continue
-
-            size = os.path.getsize(full_path)
-            mtime = os.path.getmtime(full_path)
-
-            ext = os.path.splitext(entry)[1].lower()
-            if entry.lower().endswith(".docusky.xml"):
-                ext = ".xml"
-
-            if ext in type_map:
-                ftype, category, label = type_map[ext]
-                rel_path = os.path.relpath(full_path, target)
-                files_list.append({
-                    "filename": entry,
-                    "rel_path": rel_path,
-                    "path": full_path,
-                    "size_kb": round(size / 1024, 1),
-                    "modified": mtime,
-                    "type": ftype,
-                    "category": category,
-                    "label": label,
-                    "is_binary": ext in (".pdf", ".epub", ".mobi", ".docx", ".odt")
-                })
-
-    # Sort latest modified first
-    files_list.sort(key=lambda x: x["modified"], reverse=True)
-    return files_list
+    return ops.list_library_files(target)
 
 
 @router.get("/api/complete/file")
@@ -641,59 +511,30 @@ async def get_complete_file_content(filename: str, output_dir: Optional[str] = N
     Safely retrieve content or metadata of a file in the complete directory.
     If binary file (PDF, EPUB, DOCX, ODT, MOBI), returns metadata without attempting UTF-8 read.
     """
-    safe_name = os.path.basename(filename)
-    if not safe_name or safe_name in ('.', '..'):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-
     target_dir = os.path.abspath(output_dir) if output_dir else os.path.join(base_dir, "complete")
-    full_path = os.path.normpath(os.path.join(target_dir, safe_name))
-
-    if not os.path.isfile(full_path):
-        raise HTTPException(status_code=404, detail="File not found")
-
-    ext = os.path.splitext(safe_name)[1].lower()
-    is_binary = ext in (".pdf", ".epub", ".mobi", ".docx", ".odt")
-
-    if is_binary:
-        return {
-            "filename": safe_name,
-            "is_binary": True,
-            "size_kb": round(os.path.getsize(full_path) / 1024, 1),
-            "type": ext.lstrip("."),
-            "content": None
-        }
-
     try:
-        with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-            content = f.read()
-
-        line_count = len(content.splitlines())
-        word_count = len(content)
-
-        return {
-            "filename": safe_name,
-            "is_binary": False,
-            "content": content,
-            "line_count": line_count,
-            "char_count": word_count,
-            "type": "markdown" if safe_name.endswith(".md") else "text"
-        }
+        data = ops.read_library_file(filename, target_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error reading file: {e}")
+    data.pop("path", None)
+    return data
 
 
 @router.get("/api/complete/download")
 async def download_complete_file(filename: str, output_dir: Optional[str] = None):
     """Directly stream/download any file from complete directory to browser."""
-    safe_name = os.path.basename(filename)
-    if not safe_name or safe_name in ('.', '..'):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-
     target_dir = os.path.abspath(output_dir) if output_dir else os.path.join(base_dir, "complete")
-    full_path = os.path.normpath(os.path.join(target_dir, safe_name))
-    if not os.path.isfile(full_path):
+    try:
+        full_path = ops.resolve_library_file(filename, target_dir)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
-    return FileResponse(full_path, filename=safe_name)
+    return FileResponse(full_path, filename=os.path.basename(full_path))
 
 
 # --- End-to-End Fluent 4-Step Smart Adaptive Pipeline ---
@@ -714,82 +555,13 @@ async def run_pipeline(payload: PipelinePayload):
     final_output_dir = os.path.abspath(payload.output_dir) if payload.output_dir else os.path.join(base_dir, "complete")
     formats = payload.formats or ["txt"]
 
-    TEXT_FORMATS = {"txt", "text-with-notes", "txt_notes", "txt-notes"}
-    has_text_formats = any(f.lower() in TEXT_FORMATS for f in formats)
-    has_other_formats = any(f.lower() not in TEXT_FORMATS for f in formats)
-
     def pipeline_task(job: JobInfo, log):
-        job_engine.update_progress(job.job_id, 5.0, "步驟一：驗證與解析經號")
-        log(f"=== ☸ CBETA 智慧適應型研讀流水線啟動 (共 {len(ids)} 筆經號) ===")
-        log(f"目標清單: {', '.join(ids[:10])}{' ...' if len(ids) > 10 else ''}")
-        log(f"下載格式: {', '.join(formats)} | 暫存路徑: {dest_dir} | 產出目錄: {final_output_dir}")
-
-        if has_text_formats and has_other_formats:
-            log("模式偵測: 雙軌流 (純文字經文合併排版 ＋ 電子書排版文檔自動歸檔)")
-        elif has_text_formats:
-            log("模式偵測: 純文字與 Markdown 研讀流 (解壓 ➔ 卷次排序 ➔ 合併 ➔ H2排版)")
-        else:
-            log("模式偵測: 電子書與排版文件流 (直接下載 ➔ 格式校驗 ➔ 歸檔至文檔庫)")
-
-        # Stage 1: Download all requested formats
-        job_engine.update_progress(job.job_id, 15.0, "步驟二：批次下載資源中")
-        log("\n--- [步驟二：多格式並行批次下載] ---")
-        downloader = SutraDownloader(download_dir=dest_dir)
-
-        def cb(msg):
-            if job.is_cancelled():
-                downloader.cancel()
-            log(msg)
-
-        summary = downloader.download_from_ids(
-            ids=ids,
-            formats=formats,
-            progress_callback=cb
+        job.metadata["result"] = ops.run_pipeline(
+            ids=ids, dest_dir=dest_dir, output_dir=final_output_dir, formats=formats,
+            remove_zip=payload.remove_zip, auto_heading=payload.auto_heading,
+            log=log, cancel_event=job._cancel_event,
+            progress=lambda pct, msg: job_engine.update_progress(job.job_id, pct, msg)
         )
-
-        if job.is_cancelled():
-            log("流水線在下載階段被中斷。")
-            return
-
-        log(f"下載階段完成：成功 {summary.succeeded} / 總共 {summary.total}")
-
-        # Stage 2 & 3: Text Pipeline (Only if text formats selected)
-        if has_text_formats:
-            job_engine.update_progress(job.job_id, 45.0, "步驟三：解壓卷次與智能合併")
-            log("\n--- [文字排版流：解壓縮與卷次自然排序合併] ---")
-            created_files = process_project(
-                working_dir=dest_dir,
-                output_dir=final_output_dir,
-                remove_zip=payload.remove_zip,
-                logger=log
-            )
-            log(f"合併完成：產出 {len(created_files)} 部完整典籍純文字檔")
-
-            if job.is_cancelled():
-                log("流水線在合併階段被中斷。")
-                return
-
-            job_engine.update_progress(job.job_id, 75.0, "步驟四：Markdown 轉換與 H2 卷品地排版")
-            log("\n--- [文字排版流：Markdown 轉換、防撞註解與 H2 標題排版] ---")
-            conv_count = convert_directory_to_md(
-                target_dir=final_output_dir,
-                auto_heading=payload.auto_heading,
-                remove_source=True,
-                logger=log
-            )
-            log(f"排版轉換完成：共 {conv_count} 部典籍轉換為標準 Markdown")
-        else:
-            log("\n--- [智慧跳過：未包含純文字格式，自動略過純文字卷次合併與 Markdown 轉換步驟] ---")
-
-        # Stage 4: Artifact Organizing for E-Books / Docs / Data
-        if has_other_formats:
-            job_engine.update_progress(job.job_id, 85.0, "電子書與排版文件自動歸檔")
-            log("\n--- [電子書與文件流：自動歸檔排版文檔至成果庫] ---")
-            docs = organize_downloaded_artifacts(dest_dir, final_output_dir, logger=log)
-            log(f"歸檔完成：共 {len(docs)} 份電子書/排版文件已就緒！")
-
-        job_engine.update_progress(job.job_id, 100.0, "流水線全流程圓滿完成")
-        log("\n=== ✨ CBETA 適應型研讀流水線全流程圓滿完成！請至研讀工作台查閱 ===")
 
     job = job_engine.submit_task("pipeline", pipeline_task, metadata={"ids_count": len(ids), "formats": formats})
     return {"status": "started", "job_id": job.job_id}
